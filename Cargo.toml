@@ -1,0 +1,11 @@
+[package]
+name = "surround"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dirs = "7.0.0"
+eframe = "0.38.0"
+image = "0.25"
+rodio = "0.23.0"
+tray-icon = "0.28.0"
