@@ -7,18 +7,23 @@ use std::{
     fs::{self, File},
     io::BufReader,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{Menu, MenuEvent, MenuId, MenuItem},
 };
 
 const WINDOW_WIDTH: f32 = 280.0;
 const WINDOW_HEIGHT: f32 = 275.0;
 const VALID_EXTS: &[&str] = &["mp3", "wav", "ogg", "flac"];
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/icon.png");
+
+struct TrayIds {
+    show: MenuId,
+    quit: MenuId,
+}
 
 fn load_rgba_icon() -> Result<(Vec<u8>, u32, u32), Box<dyn std::error::Error + Send + Sync>> {
     let img = image::load_from_memory(APP_ICON_BYTES)?.to_rgba8();
@@ -118,11 +123,15 @@ fn play_track(
     Ok(duration)
 }
 
-fn build_tray_icon()
--> Result<(TrayIcon, MenuItem, MenuItem), Box<dyn std::error::Error + Send + Sync>> {
+fn build_tray_icon() -> Result<(TrayIcon, TrayIds), Box<dyn std::error::Error + Send + Sync>> {
     let menu = Menu::new();
     let show_item = MenuItem::new("Show Surround", true, None);
     let quit_item = MenuItem::new("Quit", true, None);
+    let ids = TrayIds {
+        show: show_item.id().clone(),
+        quit: quit_item.id().clone(),
+    };
+
     menu.append(&show_item)?;
     menu.append(&quit_item)?;
 
@@ -134,14 +143,47 @@ fn build_tray_icon()
         .with_icon(icon)
         .build()?;
 
-    Ok((tray, show_item, quit_item))
+    Ok((tray, ids))
+}
+
+fn setup_tray() -> Result<(Option<TrayIcon>, TrayIds), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        let (tx, rx) = mpsc::channel::<Result<TrayIds, String>>();
+        std::thread::spawn(move || {
+            if let Err(err) = gtk::init() {
+                let _ = tx.send(Err(format!("Failed to initialize GTK: {err}")));
+                return;
+            }
+
+            match build_tray_icon() {
+                Ok((tray, ids)) => {
+                    let _ = tx.send(Ok(ids));
+                    // Keep `tray` alive while the GTK event loop runs.
+                    let _keep_tray_alive = tray;
+                    gtk::main();
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(format!("Failed to build tray icon: {err}")));
+                }
+            }
+        });
+
+        let ids = rx.recv()??;
+        Ok((None, ids))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let (tray, ids) = build_tray_icon()?;
+        Ok((Some(tray), ids))
+    }
 }
 
 struct SurroundApp {
     _stream_handle: Box<dyn Any>,
-    _tray: TrayIcon,
-    show_item: MenuItem,
-    quit_item: MenuItem,
+    _tray: Option<TrayIcon>,
+    tray_ids: TrayIds,
     force_quit: bool,
     player: Player,
     music_dir: PathBuf,
@@ -165,7 +207,7 @@ impl SurroundApp {
         let music_dir = get_music_dir();
         ensure_music_dir(&music_dir)?;
 
-        let (tray, show_item, quit_item) = build_tray_icon()?;
+        let (tray, tray_ids) = setup_tray()?;
 
         let stream_handle = DeviceSinkBuilder::open_default_sink()?;
         let player = Player::connect_new(stream_handle.mixer());
@@ -189,8 +231,7 @@ impl SurroundApp {
         Ok(Self {
             _stream_handle: Box::new(stream_handle),
             _tray: tray,
-            show_item,
-            quit_item,
+            tray_ids,
             force_quit: false,
             player,
             music_dir,
@@ -210,10 +251,10 @@ impl SurroundApp {
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_item.id() {
+            if event.id == self.tray_ids.show {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            } else if event.id == self.quit_item.id() {
+            } else if event.id == self.tray_ids.quit {
                 self.force_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
